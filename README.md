@@ -7,6 +7,8 @@
 
 A **native local-first MCP App plugin for Google Antigravity 2.0** that brings GitHub-style activity heatmaps, daily & monthly token analytics, prompt cache savings, peak hours, and per-model breakdowns right into the Antigravity desktop sidebar.
 
+![Antigravity Usage Monitor dashboard inside Antigravity 2.0](docs/screenshot-dark.png)
+
 > **Why this plugin exists:** Most community token monitors for Antigravity are `.vsix` extensions built only for VS Code / Antigravity IDE, or separate external widgets. **Antigravity Usage Monitor** is built natively with the [MCP Apps SDK (`@modelcontextprotocol/ext-apps`)](https://github.com/modelcontextprotocol/ext-apps) — it lives directly inside **Antigravity 2.0's left sidebar (`global`)** and **auxiliary side pane (`aux_pane`)**, inherits your host light/dark theme automatically, and runs identically on **Windows, macOS, and Linux**.
 
 ---
