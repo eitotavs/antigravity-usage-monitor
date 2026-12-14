@@ -254,6 +254,20 @@ body {
   font-size: 12px;
 }
 
+.error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
 /* KPI Grid */
 .kpi-grid {
   display: grid;

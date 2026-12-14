@@ -493,7 +493,7 @@ function formatCompact(n) {
 const server = new McpServer(
   {
     name: 'usage-monitor',
-    version: '1.1.0',
+    version: '1.1.1',
   },
   {
     capabilities: {

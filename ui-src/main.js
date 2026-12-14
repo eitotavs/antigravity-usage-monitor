@@ -560,6 +560,16 @@ function render() {
     `
     : '';
 
+  const errorBannerHtml =
+    state.error && state.data
+      ? `
+      <div class="error-banner">
+        <span>${tr.refreshErrorPrefix} ${escapeHtml(state.error)}</span>
+        <button class="btn-link" id="dismiss-error-btn">${tr.close}</button>
+      </div>
+    `
+      : '';
+
   // Day detail drawer
   let dayDetailHtml = '';
   if (state.selectedDate) {
@@ -747,6 +757,7 @@ function render() {
       </header>
 
       ${filterBannerHtml}
+      ${errorBannerHtml}
 
       <section class="kpi-grid">
         <div class="card">
@@ -927,6 +938,11 @@ function render() {
     render();
   });
 
+  document.getElementById('dismiss-error-btn')?.addEventListener('click', () => {
+    state.error = null;
+    render();
+  });
+
   document.getElementById('clear-day-btn')?.addEventListener('click', () => {
     state.selectedDate = null;
     render();
@@ -1021,7 +1037,9 @@ function render() {
 }
 
 // MCP App connection
-const app = new App({ name: 'Usage Monitor', version: '1.1.0' }, {});
+const app = new App({ name: 'Usage Monitor', version: '1.1.1' }, {});
+let appConnected = false;
+let lastRefreshAt = 0;
 
 function applyThemeContext(ctx) {
   if (!ctx) return;
@@ -1045,7 +1063,7 @@ function applyThemeContext(ctx) {
 }
 
 async function triggerRefresh(forceRescan = false) {
-  if (state.refreshing) return;
+  if (!appConnected || state.refreshing) return;
   state.refreshing = true;
   render();
   try {
@@ -1056,6 +1074,7 @@ async function triggerRefresh(forceRescan = false) {
     if (res?.structuredContent) {
       state.data = res.structuredContent;
       state.error = null;
+      lastRefreshAt = Date.now();
     }
   } catch (err) {
     state.error = err?.message || String(err);
@@ -1063,6 +1082,16 @@ async function triggerRefresh(forceRescan = false) {
     state.refreshing = false;
     state.loading = false;
     render();
+  }
+}
+
+function maybeAutoRefresh(minAgeMs = 5000) {
+  if (!appConnected || state.refreshing) return;
+  if (document.visibilityState !== 'visible') return;
+  const generatedMs = state.data?.generatedAt ? Date.parse(state.data.generatedAt) : 0;
+  const newestKnown = Math.max(lastRefreshAt, Number.isNaN(generatedMs) ? 0 : generatedMs);
+  if (Date.now() - newestKnown >= minAgeMs) {
+    triggerRefresh(false);
   }
 }
 
@@ -1080,6 +1109,13 @@ app.ontoolresult = (result) => {
     }
     state.data = result.structuredContent;
     state.error = null;
+    const generatedMs = state.data?.generatedAt ? Date.parse(state.data.generatedAt) : 0;
+    // If host replayed a cached snapshot older than 30s, refresh silently right away
+    if (appConnected && generatedMs && Date.now() - generatedMs > 30_000) {
+      triggerRefresh(false);
+    } else {
+      lastRefreshAt = Date.now();
+    }
   }
   state.loading = false;
   render();
@@ -1089,17 +1125,34 @@ app.onhostcontextchanged = (ctx) => {
   applyThemeContext(ctx);
 };
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') {
+    maybeAutoRefresh(5000);
+  }
+});
+
+window.addEventListener('focus', () => {
+  maybeAutoRefresh(5000);
+});
+
+setInterval(() => {
+  maybeAutoRefresh(60_000);
+}, 60_000);
+
 render();
 
 try {
   await app.connect();
+  appConnected = true;
   applyThemeContext(app.getHostContext());
-  // Safety net if host opens view without immediately delivering a tool result
+  // Safety net if host opens view without delivering a fresh tool result (or delivered a stale cached one)
   setTimeout(() => {
-    if (!state.data && !state.refreshing) {
+    if (!state.data) {
       triggerRefresh(false);
+    } else {
+      maybeAutoRefresh(30_000);
     }
-  }, 1500);
+  }, 800);
 } catch (err) {
   state.error = err?.message || String(err);
   state.loading = false;
