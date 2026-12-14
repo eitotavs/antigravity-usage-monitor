@@ -20,6 +20,8 @@ A **native local-first MCP App plugin for Google Antigravity 2.0** that brings G
 - **Prompt Cache Savings & Est. API Value:** See your cache hit rate (%) and optional equivalent API cost & dollar savings (clearly marked as reference estimates, toggleable in 1 click).
 - **Interactive Model Filter:** Click any model in **Usage by Model** to filter KPIs, heatmap, charts, and conversations to that model.
 - **Peak Hours & Activity Streaks:** Track your current streak, personal record, and 24-hour usage profile.
+- **Tasks & Records Tab:** Dedicated tab highlighting your **longest single agent task** (continuous run excluding idle breaks >15m), **longest sessions**, total active work time, and **tool calls** executed.
+- **Auto Live Refresh:** Automatically refreshes when switching back to the Usage Monitor tab, focusing the window, or every 60 seconds.
 - **Auto EN / PT-BR Localization:** Automatically follows your Antigravity host `locale` (English or Brazilian Portuguese), with a manual toggle in the header.
 - **Fast & Lightweight:** Streaming JSONL reader with file `(mtime, size)` caching, bundled into a single self-contained MCP server + single-file HTML view with zero runtime dependencies.
 
@@ -110,7 +112,7 @@ After rebuilding an already-running plugin, refresh MCP Servers in Antigravity S
 O **Antigravity Usage Monitor** é um plugin nativo (MCP App) 100% local para o **Google Antigravity 2.0** que adiciona um painel visual completo direto na **barra lateral esquerda** e no **painel auxiliar**, com:
 - **Mapa de calor (heatmap)** de 6 meses ou 1 ano com 4 paletas de cores (Esmeralda, Fogo, Oceano, Violeta);
 - **Gráficos de tokens por dia e por mês** (Entrada, Saída e Cache), com alternância para *Sem cache* e *Mensagens*;
-- **Economia de cache (%)**, **estimativa opcional de custo de API**, **filtro clicável por modelo**, **horários de pico** e **sequência de dias (streak)**;
+- **Economia de cache (%)**, **estimativa opcional de custo de API**, **filtro clicável por modelo**, **horários de pico**, **sequência de dias (streak)** e aba **Tarefas & Recordes** (tarefa mais longa, sessões mais longas, tempo ativo e *tool calls*);
 - **Idioma automático (PT-BR / EN)** e suporte completo aos temas claro e escuro do app.
 
 Para instalar no Windows, basta rodar no PowerShell:

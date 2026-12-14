@@ -10,10 +10,10 @@ const __dirname = path.dirname(__filename);
 const root = path.resolve(__dirname, '..');
 const pluginDist = path.join(root, 'dist', 'usage-monitor');
 
-function toIsoDaysAgo(daysAgo, hour = 14) {
+function toIsoDaysAgo(daysAgo, hour = 14, minute = 15, second = 0) {
   const d = new Date();
   d.setDate(d.getDate() - daysAgo);
-  d.setHours(hour, 15, 0, 0);
+  d.setHours(hour, minute, second, 0);
   return d.toISOString();
 }
 
@@ -34,20 +34,28 @@ try {
     JSON.stringify({
       type: 'PLANNER_RESPONSE',
       source: 'MODEL',
-      created_at: toIsoDaysAgo(2, 10),
+      created_at: toIsoDaysAgo(2, 10, 18, 30),
       model: 'gemini-4-neon-high',
       input_tokens: 1000,
       cache_read_tokens: 500,
       output_tokens: 200,
+      tool_calls: [{ name: 'read_file' }, { name: 'edit_file' }],
+    }),
+    JSON.stringify({
+      type: 'USER_INPUT',
+      source: 'USER_EXPLICIT',
+      created_at: toIsoDaysAgo(1, 15, 0, 0),
+      content: 'Refactor analytics module',
     }),
     JSON.stringify({
       type: 'PLANNER_RESPONSE',
       source: 'MODEL',
-      created_at: toIsoDaysAgo(1, 15),
+      created_at: toIsoDaysAgo(1, 15, 5, 0),
       model: 'claude-3-7-sonnet',
       input_tokens: 2000,
       cache_read_tokens: 4000,
       output_tokens: 600,
+      tool_calls: [{ name: 'run_command' }],
     }),
     '{"broken_json_line_simulating_active_write": ',
   ];
@@ -180,6 +188,15 @@ try {
     assert.equal(alphaConv.title, 'Build a dashboard', 'Should strip tags cleanly from title');
     assert.equal(alphaConv.activeDates.length, 2, 'Multi-day session should record 2 activeDates');
     assert.equal(alphaConv.models.length, 2, 'Should record both models used in conv-alpha');
+    assert.equal(alphaConv.toolCalls, 3, 'Should count 3 tool calls across conv-alpha');
+    assert.equal(alphaConv.activeDurationSec, 510, 'Should sum 210s + 300s active work ignoring overnight gap');
+    assert.equal(alphaConv.longestTaskSec, 300, 'Longest single run in conv-alpha should be 300s');
+
+    assert.ok(Array.isArray(sc.longestTasks) && sc.longestTasks.length >= 2, 'longestTasks should be populated');
+    assert.equal(sc.longestTasks[0].durationSec, 300, 'Top longest task should be 300s');
+    assert.equal(sc.longestTasks[0].prompt, 'Refactor analytics module');
+    assert.equal(sc.longestTasks[1].durationSec, 210, 'Second longest task should be 210s');
+    assert.equal(sc.meta.totalToolCalls, 3, 'Meta totalToolCalls should be 3');
 
     // Test app-only refresh tool
     const refreshRes = await sendReq('tools/call', {

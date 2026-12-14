@@ -11,6 +11,7 @@ const state = {
   data: null,
   lang: detectLang(),
   langManual: false,
+  activeTab: 'overview', // overview | tasks
   range: '30d', // today | 7d | 30d | month | 180d | all
   metric: 'total', // total | nocache | messages
   palette: 'green', // green | fire | blue | purple
@@ -41,6 +42,18 @@ function formatCompact(n) {
 
 function formatFull(n) {
   return (Number(n) || 0).toLocaleString(state.lang);
+}
+
+function formatDuration(totalSec) {
+  const s = Math.max(0, Math.round(Number(totalSec) || 0));
+  if (s < 60) return `${s}s`;
+  const hours = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
 function formatModelName(raw) {
@@ -645,11 +658,12 @@ function render() {
           .map((c) => {
             const tot = c.input + c.output + c.cache;
             const noCache = c.input + c.output;
+            const durText = c.activeDurationSec > 0 ? ` · ${formatDuration(c.activeDurationSec)}` : '';
             return `
               <div class="conv-row" title="${tr.inputLabel}: ${formatFull(c.input)} | ${tr.outputLabel}: ${formatFull(c.output)} | ${tr.cacheLabel}: ${formatFull(c.cache)}">
                 <div style="min-width:0;">
                   <div class="conv-title">${escapeHtml(c.title)}</div>
-                  <div class="conv-sub">${formatDateLocal(c.date)} · ${tr.turns(c.turns)} · ${c.messages} msgs</div>
+                  <div class="conv-sub">${formatDateLocal(c.date)} · ${tr.turns(c.turns)} · ${c.messages} msgs${durText}</div>
                 </div>
                 <span class="badge">${escapeHtml(formatModelName(c.model))}</span>
                 <div class="conv-tokens">
@@ -660,6 +674,206 @@ function render() {
             `;
           })
           .join('');
+
+  // Tasks & Records tab calculations (filtered by active range & optional model)
+  const filteredTasks = (data.longestTasks || []).filter((r) => {
+    if (state.selectedModel && r.model !== state.selectedModel) return false;
+    return r.date >= bounds.startKey && r.date <= bounds.endKey;
+  });
+  const topTask = filteredTasks[0] || null;
+  const maxTaskSec = Math.max(1, topTask?.durationSec || 1);
+
+  const rangeSessions = data.conversations
+    .filter((c) => {
+      if (state.selectedModel) {
+        const used = Array.isArray(c.models)
+          ? c.models.includes(state.selectedModel)
+          : c.model === state.selectedModel;
+        if (!used) return false;
+      }
+      return c.date >= bounds.startKey && c.date <= bounds.endKey;
+    })
+    .slice()
+    .sort((a, b) => (b.activeDurationSec || 0) - (a.activeDurationSec || 0));
+
+  const topSession = rangeSessions[0] || null;
+  const maxSessionSec = Math.max(1, topSession?.activeDurationSec || 1);
+
+  let rangeActiveSec = 0;
+  let rangeToolCalls = 0;
+  let rangeActiveDayCount = 0;
+  for (const d of filteredRawDaily) {
+    rangeActiveSec += d.activeSec || 0;
+    rangeToolCalls += d.toolCalls || 0;
+    if ((d.activeSec || 0) > 0 || d.turns > 0) rangeActiveDayCount += 1;
+  }
+  const avgActivePerDaySec =
+    rangeActiveDayCount > 0 ? Math.round(rangeActiveSec / rangeActiveDayCount) : 0;
+
+  const topTaskTabChip = topTask ? `<span class="tab-chip">${formatDuration(topTask.durationSec)}</span>` : '';
+
+  const tasksHeroHtml = topTask
+    ? `
+      <section class="hero-record">
+        <div class="hero-record-left">
+          <div class="hero-kicker">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <polyline points="12 7 12 12 15 15"/>
+            </svg>
+            ${tr.longestTaskHero}
+          </div>
+          <div class="hero-prompt">${escapeHtml(topTask.prompt)}</div>
+          <div class="hero-meta">
+            <span>${formatDateLocal(topTask.date)}</span>
+            <span class="badge">${escapeHtml(formatModelName(topTask.model))}</span>
+            <span>${tr.toolCallsUnit(topTask.toolCalls || 0)}</span>
+            <span>· ${tr.turns(topTask.turns || 0)}</span>
+            <span>· ${formatCompact((topTask.input || 0) + (topTask.output || 0) + (topTask.cache || 0))} ${tr.tokensUnit}</span>
+          </div>
+        </div>
+        <div class="hero-duration">
+          <div class="hero-duration-val">${formatDuration(topTask.durationSec)}</div>
+          <div class="hero-duration-sub">${tr.longestTaskSub}</div>
+        </div>
+      </section>
+    `
+    : `<section class="card section-card"><div class="empty-state" style="padding:20px 0;">${tr.noTasksInPeriod}</div></section>`;
+
+  const longestTasksListHtml =
+    filteredTasks.length === 0
+      ? `<div class="empty-state" style="padding:18px 0;">${tr.noTasksInPeriod}</div>`
+      : filteredTasks
+          .slice(0, 15)
+          .map((r, idx) => {
+            const pct = Math.max(3, Math.round((r.durationSec / maxTaskSec) * 100));
+            const rankCls = idx === 0 ? ' top1' : idx === 1 ? ' top2' : idx === 2 ? ' top3' : '';
+            const totTok = (r.input || 0) + (r.output || 0) + (r.cache || 0);
+            const convSuffix =
+              r.convTitle && r.convTitle !== r.prompt
+                ? `<span>${tr.inConversation} ${escapeHtml(r.convTitle)}</span>`
+                : '';
+            return `
+              <div class="rank-item">
+                <div class="rank-top">
+                  <span class="rank-num${rankCls}">#${idx + 1}</span>
+                  <div style="min-width:0;">
+                    <div class="rank-title" title="${escapeHtml(r.prompt)}">${escapeHtml(r.prompt)}</div>
+                    <div class="rank-sub">
+                      <span>${formatDateLocal(r.date)}</span>
+                      <span>${escapeHtml(formatModelName(r.model))}</span>
+                      <span>${tr.toolCallsUnit(r.toolCalls || 0)}</span>
+                      <span>${tr.turns(r.turns || 0)}</span>
+                      <span>${formatCompact(totTok)} ${tr.tokensUnit}</span>
+                      ${convSuffix}
+                    </div>
+                  </div>
+                  <div class="rank-dur">${formatDuration(r.durationSec)}</div>
+                </div>
+                <div class="rank-bar-track">
+                  <div class="rank-bar-fill" style="width:${pct}%"></div>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+  const longestSessionsListHtml =
+    rangeSessions.length === 0
+      ? `<div class="empty-state" style="padding:18px 0;">${tr.noConvs}</div>`
+      : rangeSessions
+          .slice(0, 10)
+          .map((c, idx) => {
+            const dur = c.activeDurationSec || 0;
+            const pct = Math.max(3, Math.round((dur / maxSessionSec) * 100));
+            const rankCls = idx === 0 ? ' top1' : idx === 1 ? ' top2' : idx === 2 ? ' top3' : '';
+            const totTok = c.input + c.output + c.cache;
+            const peakText = c.longestTaskSec > 0 ? `<span>${tr.peakRun(formatDuration(c.longestTaskSec))}</span>` : '';
+            return `
+              <div class="rank-item">
+                <div class="rank-top">
+                  <span class="rank-num${rankCls}">#${idx + 1}</span>
+                  <div style="min-width:0;">
+                    <div class="rank-title" title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</div>
+                    <div class="rank-sub">
+                      <span>${formatDateLocal(c.date)}</span>
+                      <span>${escapeHtml(formatModelName(c.model))}</span>
+                      ${peakText}
+                      <span>${tr.toolCallsUnit(c.toolCalls || 0)}</span>
+                      <span>${formatCompact(totTok)} ${tr.tokensUnit}</span>
+                    </div>
+                  </div>
+                  <div class="rank-dur">${formatDuration(dur)}</div>
+                </div>
+                <div class="rank-bar-track">
+                  <div class="rank-bar-fill" style="width:${pct}%"></div>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+  const tasksTabHtml = `
+    ${tasksHeroHtml}
+
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">
+          <span>${tr.longestSessionKpi}</span>
+          <span>${tr.rangeLabels[state.range]}</span>
+        </div>
+        <div class="kpi-value">${topSession ? formatDuration(topSession.activeDurationSec || 0) : '0s'}</div>
+        <div class="kpi-meta">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${topSession ? escapeHtml(topSession.title) : '—'}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">
+          <span>${tr.activeTimeKpi}</span>
+          <span>${tr.rangeLabels[state.range]}</span>
+        </div>
+        <div class="kpi-value">${formatDuration(rangeActiveSec)}</div>
+        <div class="kpi-meta">
+          <span>${tr.avgActiveDay(formatDuration(avgActivePerDaySec))}</span>
+          <span>· ${tr.idleGapNote}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">
+          <span>${tr.toolCallsKpi}</span>
+          <span>${tr.rangeLabels[state.range]}</span>
+        </div>
+        <div class="kpi-value">${formatFull(rangeToolCalls)}</div>
+        <div class="kpi-meta">
+          <span>${tr.shownCount(filteredTasks.length)} · ${tr.activeDays(rangeActiveDayCount)}</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card section-card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">${tr.longestTasksTitle}</h2>
+          <div class="section-hint">${tr.longestTasksHint}</div>
+        </div>
+        <span class="section-hint">${tr.rangeLabels[state.range]}</span>
+      </div>
+      <div class="rank-list">${longestTasksListHtml}</div>
+    </section>
+
+    <section class="card">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">${tr.longestSessionsTitle}</h2>
+          <div class="section-hint">${tr.longestSessionsHint}</div>
+        </div>
+        <span class="section-hint">${tr.rangeLabels[state.range]}</span>
+      </div>
+      <div class="rank-list">${longestSessionsListHtml}</div>
+    </section>
+  `;
 
   const modelsHtml =
     models.length === 0
@@ -756,9 +970,23 @@ function render() {
         </div>
       </header>
 
+      <nav class="view-tabs" role="tablist">
+        <button class="view-tab ${state.activeTab === 'overview' ? 'active' : ''}" data-tab="overview" role="tab" aria-selected="${state.activeTab === 'overview'}">
+          ${tr.tabOverview}
+        </button>
+        <button class="view-tab ${state.activeTab === 'tasks' ? 'active' : ''}" data-tab="tasks" role="tab" aria-selected="${state.activeTab === 'tasks'}">
+          ${tr.tabTasks}
+          ${topTaskTabChip}
+        </button>
+      </nav>
+
       ${filterBannerHtml}
       ${errorBannerHtml}
 
+      ${
+        state.activeTab === 'tasks'
+          ? tasksTabHtml
+          : `
       <section class="kpi-grid">
         <div class="card">
           <div class="kpi-label">
@@ -885,10 +1113,20 @@ function render() {
       </section>
 
       ${state.showCost ? `<div class="cost-disclaimer">${tr.costDisclaimer}</div>` : ''}
+      `
+      }
     </div>
   `;
 
   // Event bindings
+  root.querySelectorAll('[data-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activeTab = btn.getAttribute('data-tab');
+      hideTooltip();
+      render();
+    });
+  });
+
   root.querySelectorAll('[data-range]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.range = btn.getAttribute('data-range');
@@ -1037,7 +1275,7 @@ function render() {
 }
 
 // MCP App connection
-const app = new App({ name: 'Usage Monitor', version: '1.1.1' }, {});
+const app = new App({ name: 'Usage Monitor', version: '1.2.0' }, {});
 let appConnected = false;
 let lastRefreshAt = 0;
 

@@ -13,6 +13,8 @@ const __dirname = path.dirname(__filename);
 const APP_URI = 'ui://usage-monitor/app.html';
 const RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 const MAX_RECENT_CONVERSATIONS = 100;
+const MAX_LONGEST_TASKS = 40;
+const MAX_ACTIVE_GAP_SEC = 15 * 60; // Ignore idle gaps > 15 min when computing active time
 
 function getBrainDir() {
   if (process.env.ANTIGRAVITY_BRAIN_DIR) {
@@ -104,6 +106,42 @@ async function parseTranscriptFile(filePath, convId) {
   let totalCache = 0;
   let totalTurns = 0;
   let totalMessages = 0;
+  let totalToolCalls = 0;
+  let activeDurationSec = 0;
+  let prevStepMs = null;
+
+  const taskRuns = [];
+  let curRun = null;
+
+  function flushCurrentRun() {
+    if (!curRun) return;
+    const durationSec = Math.max(0, Math.round((curRun.endMs - curRun.startMs) / 1000));
+    if (curRun.turns > 0 || curRun.toolCalls > 0 || durationSec > 0) {
+      let runModel = 'unknown';
+      let bestM = -1;
+      for (const [m, tok] of Object.entries(curRun.modelTok)) {
+        if (tok > bestM) {
+          bestM = tok;
+          runModel = m;
+        }
+      }
+      taskRuns.push({
+        convId,
+        prompt: curRun.prompt,
+        date: curRun.date,
+        startedAt: curRun.startedAt,
+        durationSec,
+        turns: curRun.turns,
+        toolCalls: curRun.toolCalls,
+        input: curRun.input,
+        output: curRun.output,
+        cache: curRun.cache,
+        model: runModel,
+      });
+    }
+    curRun = null;
+  }
+
   const modelTotals = {};
   const dayBuckets = {};
   const hourBuckets = Array.from({ length: 24 }, () => ({
@@ -130,16 +168,42 @@ async function parseTranscriptFile(filePath, convId) {
       const tsRaw = obj.created_at || obj.timestamp;
       const dt = tsRaw ? new Date(tsRaw) : null;
       const validDt = dt && !Number.isNaN(dt.getTime()) ? dt : null;
+      const dtMs = validDt ? validDt.getTime() : null;
 
       if (validDt) {
         const iso = validDt.toISOString();
         if (!firstAt || iso < firstAt) firstAt = iso;
         if (!lastAt || iso > lastAt) lastAt = iso;
+
+        if (prevStepMs !== null) {
+          const gapSec = (dtMs - prevStepMs) / 1000;
+          if (gapSec > 0 && gapSec <= MAX_ACTIVE_GAP_SEC) {
+            activeDurationSec += gapSec;
+            const dkGap = toLocalDateKey(validDt);
+            if (!dayBuckets[dkGap]) {
+              dayBuckets[dkGap] = {
+                input: 0,
+                output: 0,
+                cache: 0,
+                turns: 0,
+                messages: 0,
+                toolCalls: 0,
+                activeSec: 0,
+                models: {},
+              };
+            }
+            dayBuckets[dkGap].activeSec += gapSec;
+          }
+        }
+        prevStepMs = dtMs;
       }
 
       if (obj.type === 'USER_INPUT') {
-        if (!title && typeof obj.content === 'string') {
-          title = extractConversationTitle(obj.content);
+        flushCurrentRun();
+        const promptText =
+          typeof obj.content === 'string' ? extractConversationTitle(obj.content) : '';
+        if (!title && promptText) {
+          title = promptText;
         }
         totalMessages += 1;
         if (validDt) {
@@ -151,12 +215,57 @@ async function parseTranscriptFile(filePath, convId) {
               cache: 0,
               turns: 0,
               messages: 0,
+              toolCalls: 0,
+              activeSec: 0,
               models: {},
             };
           }
           dayBuckets[dk].messages += 1;
+          curRun = {
+            prompt: promptText || title || `Session ${convId.slice(0, 8)}`,
+            date: dk,
+            startedAt: validDt.toISOString(),
+            startMs: dtMs,
+            endMs: dtMs,
+            turns: 0,
+            toolCalls: 0,
+            input: 0,
+            output: 0,
+            cache: 0,
+            modelTok: {},
+          };
         }
         continue;
+      }
+
+      // Track continuous run duration (ignore idle gaps > MAX_ACTIVE_GAP_SEC)
+      if (curRun && dtMs !== null) {
+        const runGap = (dtMs - curRun.endMs) / 1000;
+        if (runGap >= 0 && runGap <= MAX_ACTIVE_GAP_SEC) {
+          curRun.endMs = dtMs;
+        }
+      }
+
+      const stepToolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls.length : 0;
+      if (stepToolCalls > 0) {
+        totalToolCalls += stepToolCalls;
+        if (curRun) curRun.toolCalls += stepToolCalls;
+        if (validDt) {
+          const dk = toLocalDateKey(validDt);
+          if (!dayBuckets[dk]) {
+            dayBuckets[dk] = {
+              input: 0,
+              output: 0,
+              cache: 0,
+              turns: 0,
+              messages: 0,
+              toolCalls: 0,
+              activeSec: 0,
+              models: {},
+            };
+          }
+          dayBuckets[dk].toolCalls += stepToolCalls;
+        }
       }
 
       const hasTokens =
@@ -179,6 +288,14 @@ async function parseTranscriptFile(filePath, convId) {
       totalCache += cacheTok;
       totalTurns += 1;
 
+      if (curRun) {
+        curRun.turns += 1;
+        curRun.input += inTok;
+        curRun.output += outTok;
+        curRun.cache += cacheTok;
+        curRun.modelTok[model] = (curRun.modelTok[model] || 0) + inTok + outTok + cacheTok;
+      }
+
       if (!modelTotals[model]) {
         modelTotals[model] = { input: 0, output: 0, cache: 0, turns: 0 };
       }
@@ -196,6 +313,8 @@ async function parseTranscriptFile(filePath, convId) {
             cache: 0,
             turns: 0,
             messages: 0,
+            toolCalls: 0,
+            activeSec: 0,
             models: {},
           };
         }
@@ -219,6 +338,7 @@ async function parseTranscriptFile(filePath, convId) {
         hourBuckets[hr].turns += 1;
       }
     }
+    flushCurrentRun();
   } catch {
     return null;
   }
@@ -237,9 +357,18 @@ async function parseTranscriptFile(filePath, convId) {
 
   const fallbackDate = toLocalDateKey(new Date(stat.mtimeMs));
   const activeDates = Object.keys(dayBuckets).sort();
+  const convTitle = title || `Session ${convId.slice(0, 8)}`;
+  const longestTaskSec = taskRuns.reduce((mx, r) => Math.max(mx, r.durationSec), 0);
+
+  // Attach conversation title to each run
+  for (const r of taskRuns) {
+    r.convTitle = convTitle;
+    if (!r.prompt) r.prompt = convTitle;
+  }
+
   const parsed = {
     id: convId,
-    title: title || `Session ${convId.slice(0, 8)}`,
+    title: convTitle,
     firstAt,
     lastAt: lastAt || new Date(stat.mtimeMs).toISOString(),
     date: lastAt ? toLocalDateKey(new Date(lastAt)) : fallbackDate,
@@ -251,6 +380,10 @@ async function parseTranscriptFile(filePath, convId) {
     cache: totalCache,
     turns: totalTurns,
     messages: totalMessages,
+    toolCalls: totalToolCalls,
+    activeDurationSec: Math.round(activeDurationSec),
+    longestTaskSec,
+    taskRuns,
     dayBuckets,
     hourBuckets,
   };
@@ -274,10 +407,13 @@ export async function collectUsageData() {
     turns: 0,
   }));
   const conversations = [];
+  const allTaskRuns = [];
   const seenFiles = new Set();
 
   let scannedDirs = 0;
   let readableTranscripts = 0;
+  let totalActiveSec = 0;
+  let totalToolCalls = 0;
 
   if (fs.existsSync(brainDir)) {
     let entries = [];
@@ -319,6 +455,8 @@ export async function collectUsageData() {
         readableTranscripts += 1;
 
         if (parsed.turns > 0 || parsed.messages > 0) {
+          totalActiveSec += parsed.activeDurationSec;
+          totalToolCalls += parsed.toolCalls;
           conversations.push({
             id: parsed.id,
             title: parsed.title,
@@ -333,7 +471,18 @@ export async function collectUsageData() {
             cache: parsed.cache,
             turns: parsed.turns,
             messages: parsed.messages,
+            toolCalls: parsed.toolCalls,
+            activeDurationSec: parsed.activeDurationSec,
+            longestTaskSec: parsed.longestTaskSec,
           });
+        }
+
+        if (Array.isArray(parsed.taskRuns)) {
+          for (const run of parsed.taskRuns) {
+            if (run.durationSec > 0 || run.toolCalls > 0) {
+              allTaskRuns.push(run);
+            }
+          }
         }
 
         for (const [dk, b] of Object.entries(parsed.dayBuckets)) {
@@ -345,6 +494,8 @@ export async function collectUsageData() {
               cache: 0,
               turns: 0,
               messages: 0,
+              toolCalls: 0,
+              activeSec: 0,
               conversations: 0,
               models: {},
             };
@@ -355,6 +506,8 @@ export async function collectUsageData() {
           agg.cache += b.cache;
           agg.turns += b.turns;
           agg.messages += b.messages;
+          agg.toolCalls += b.toolCalls || 0;
+          agg.activeSec += Math.round(b.activeSec || 0);
           agg.conversations += 1;
 
           for (const [m, ms] of Object.entries(b.models)) {
@@ -389,6 +542,9 @@ export async function collectUsageData() {
 
   conversations.sort((a, b) => (b.lastAt || '').localeCompare(a.lastAt || ''));
   const recentConversations = conversations.slice(0, MAX_RECENT_CONVERSATIONS);
+
+  allTaskRuns.sort((a, b) => b.durationSec - a.durationSec || b.toolCalls - a.toolCalls);
+  const longestTasks = allTaskRuns.slice(0, MAX_LONGEST_TASKS);
 
   // Active streak (DST-safe UTC day stepping)
   const activeDates = new Set(
@@ -456,6 +612,8 @@ export async function collectUsageData() {
       totalConversations: conversations.length,
       currentStreak,
       longestStreak,
+      totalActiveSec: Math.round(totalActiveSec),
+      totalToolCalls,
     },
     quickSummary: {
       today: {
@@ -480,6 +638,7 @@ export async function collectUsageData() {
     daily,
     hourly,
     conversations: recentConversations,
+    longestTasks,
   };
 }
 
@@ -493,7 +652,7 @@ function formatCompact(n) {
 const server = new McpServer(
   {
     name: 'usage-monitor',
-    version: '1.1.1',
+    version: '1.2.0',
   },
   {
     capabilities: {
