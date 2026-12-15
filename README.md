@@ -20,6 +20,8 @@ A **native local-first MCP App plugin for Google Antigravity 2.0** that brings G
 - **Prompt Cache Savings & Est. API Value:** See your cache hit rate (%) and optional equivalent API cost & dollar savings (clearly marked as reference estimates, toggleable in 1 click).
 - **Interactive Model Filter:** Click any model in **Usage by Model** to filter KPIs, heatmap, charts, and conversations to that model.
 - **Peak Hours & Activity Streaks:** Track your current streak, personal record, and 24-hour usage profile.
+- **Current Context Window Monitor & Compaction Tracking:** Tracks last-turn context usage (`input + cache + output`) per chat and in a 200K KPI meter with visual **yellow (≥100K)** and **red (≥150K)** alerts so you know immediately when to compact or switch chats. Automatically detects `/compact` (`CHECKPOINT`) events with a **Compacted** badge and compaction counter (`↻ N×`).
+- **Project Badges & Dedicated Projects Tab:** Resolves Antigravity workspace projects from `~/.gemini/config/projects/` (plus optional sidebar title/project metadata) to display clickable project pills on each chat, filter by project, and break down total tokens, share, peak context, and per-session context inside the **Projects** tab.
 - **Tasks & Records Tab:** Dedicated tab highlighting your **longest single agent task** (continuous run excluding idle breaks >15m), **longest sessions**, total active work time, and **tool calls** executed.
 - **Auto Live Refresh:** Automatically refreshes when switching back to the Usage Monitor tab, focusing the window, or every 60 seconds.
 - **Auto EN / PT-BR Localization:** Automatically follows your Antigravity host `locale` (English or Brazilian Portuguese), with a manual toggle in the header.
@@ -65,7 +67,7 @@ Once installed in Google Antigravity 2.0:
 
 ## Privacy & Security
 
-- **100% local:** Reads only local Antigravity conversation transcripts from `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` (or `transcript_full.jsonl`).
+- **100% local:** Reads only local Antigravity conversation transcripts from `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` (or `transcript_full.jsonl`), local project definitions from `~/.gemini/config/projects/*.json`, and optional local metadata cache from `~/.gemini/antigravity/plugin_data/usage-monitor/conversations-meta.json`.
 - **Zero telemetry / zero network calls:** The MCP App runs inside Antigravity's default strict CSP (`default-src 'none'`) with all UI code bundled inline — no external scripts, CDNs, or outbound requests.
 - **Custom data path:** Override the default folder with `ANTIGRAVITY_BRAIN_DIR` or `ANTIGRAVITY_DATA_DIR` if needed.
 
@@ -112,6 +114,8 @@ After rebuilding an already-running plugin, refresh MCP Servers in Antigravity S
 O **Antigravity Usage Monitor** é um plugin nativo (MCP App) 100% local para o **Google Antigravity 2.0** que adiciona um painel visual completo direto na **barra lateral esquerda** e no **painel auxiliar**, com:
 - **Mapa de calor (heatmap)** de 6 meses ou 1 ano com 4 paletas de cores (Esmeralda, Fogo, Oceano, Violeta);
 - **Gráficos de tokens por dia e por mês** (Entrada, Saída e Cache), com alternância para *Sem cache* e *Mensagens*;
+- **Contexto atual e `/compact`:** KPI card e selo por chat com alertas em **amarelo (≥100K)** e **vermelho (≥150K)** para saber quando compactar ou trocar de chat, além de detecção automática de `/compact` (`CHECKPOINT`) com selo **Compactado** e contador (`↻ N×`);
+- **Badges de projeto e aba Projetos:** identifica os projetos locais (`~/.gemini/config/projects/`) ao lado do nome de cada conversa (com filtro clicável) e agrupa consumo total, maior contexto e contexto por sessão na aba **Projetos**;
 - **Economia de cache (%)**, **estimativa opcional de custo de API**, **filtro clicável por modelo**, **horários de pico**, **sequência de dias (streak)** e aba **Tarefas & Recordes** (tarefa mais longa, sessões mais longas, tempo ativo e *tool calls*);
 - **Idioma automático (PT-BR / EN)** e suporte completo aos temas claro e escuro do app.
 

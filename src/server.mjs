@@ -12,9 +12,10 @@ const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://usage-monitor/app.html';
 const RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
-const MAX_RECENT_CONVERSATIONS = 100;
+const MAX_RECENT_CONVERSATIONS = 200;
 const MAX_LONGEST_TASKS = 40;
 const MAX_ACTIVE_GAP_SEC = 15 * 60; // Ignore idle gaps > 15 min when computing active time
+const OUTSIDE_PROJECT_ID = 'outside-of-project';
 
 function getBrainDir() {
   if (process.env.ANTIGRAVITY_BRAIN_DIR) {
@@ -24,6 +25,190 @@ function getBrainDir() {
     return path.join(process.env.ANTIGRAVITY_DATA_DIR, 'brain');
   }
   return path.join(os.homedir(), '.gemini', 'antigravity', 'brain');
+}
+
+function getProjectsDir() {
+  if (process.env.ANTIGRAVITY_PROJECTS_DIR) {
+    return process.env.ANTIGRAVITY_PROJECTS_DIR;
+  }
+  return path.join(os.homedir(), '.gemini', 'config', 'projects');
+}
+
+function getPluginDataDir() {
+  for (const arg of process.argv.slice(2)) {
+    if (arg.startsWith('--data_dir=')) {
+      const val = arg.slice('--data_dir='.length).trim();
+      if (val) return val;
+    }
+  }
+  if (process.env.USAGE_MONITOR_DATA_DIR) {
+    return process.env.USAGE_MONITOR_DATA_DIR;
+  }
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'usage-monitor');
+}
+
+function normalizeFsPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  let p = rawPath.trim();
+  if (p.toLowerCase().startsWith('file://')) {
+    p = p.slice(7);
+    if (p.startsWith('///')) p = p.slice(2);
+    else if (p.startsWith('/')) {
+      // Strip leading slash before Windows drive letter (e.g. /c:/...)
+      const decodedCheck = decodeURIComponent(p);
+      if (/^\/[a-zA-Z]:/.test(decodedCheck)) p = p.slice(1);
+    }
+    try {
+      p = decodeURIComponent(p);
+    } catch {
+      // Keep original on malformed percent-encoding
+    }
+  }
+  p = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (/^\/[a-zA-Z]:/.test(p)) p = p.slice(1);
+  return p.toLowerCase();
+}
+
+async function loadProjects() {
+  const projectsDir = getProjectsDir();
+  const projectsMap = new Map();
+  const folderMatchers = [];
+
+  if (!fs.existsSync(projectsDir)) {
+    return { projectsMap, folderMatchers };
+  }
+
+  let entries = [];
+  try {
+    entries = await fs.promises.readdir(projectsDir, { withFileTypes: true });
+  } catch {
+    return { projectsMap, folderMatchers };
+  }
+
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    try {
+      const raw = await fs.promises.readFile(path.join(projectsDir, entry.name), 'utf8');
+      const data = JSON.parse(raw);
+      const id = typeof data?.id === 'string' && data.id.trim() ? data.id.trim() : entry.name.replace(/\.json$/i, '');
+      const name = typeof data?.name === 'string' && data.name.trim() ? data.name.trim() : id.slice(0, 8);
+      const resources = Array.isArray(data?.projectResources?.resources) ? data.projectResources.resources : [];
+      const folders = [];
+      for (const r of resources) {
+        const rawUri = typeof r?.folderUri === 'string' ? r.folderUri : r?.path || '';
+        const norm = normalizeFsPath(rawUri);
+        if (norm) {
+          folders.push(norm);
+          folderMatchers.push({ prefix: norm, projectId: id });
+          const encoded = rawUri
+            .replace(/^file:\/\/\//i, '')
+            .replace(/^\/([a-zA-Z]%3A)/i, '$1')
+            .toLowerCase();
+          if (encoded && encoded !== norm) {
+            folderMatchers.push({ prefix: encoded, projectId: id });
+          }
+        }
+      }
+      projectsMap.set(id, { id, name, folders });
+    } catch {
+      // Ignore invalid project JSON files
+    }
+  }
+
+  folderMatchers.sort((a, b) => b.prefix.length - a.prefix.length);
+  return { projectsMap, folderMatchers };
+}
+
+async function fetchConversationMetadata() {
+  const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const convMetaMap = new Map();
+
+  // Load optional synced metadata file from plugin data directory
+  const metaCachePath = path.join(getPluginDataDir(), 'conversations-meta.json');
+  try {
+    if (fs.existsSync(metaCachePath)) {
+      const raw = await fs.promises.readFile(metaCachePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      const list = Array.isArray(parsed?.conversations)
+        ? parsed.conversations
+        : Array.isArray(parsed)
+        ? parsed
+        : Object.values(parsed?.byId || {});
+      for (const c of list) {
+        if (!c?.id) continue;
+        convMetaMap.set(c.id, {
+          title: typeof c.title === 'string' ? c.title.trim() : typeof c?.annotations?.title === 'string' ? c.annotations.title.trim() : '',
+          summary: typeof c.summary === 'string' ? c.summary.trim() : typeof c?.state?.summary === 'string' ? c.state.summary.trim() : '',
+          projectId: typeof c.projectId === 'string' ? c.projectId.trim() : typeof c?.metadata?.projectId === 'string' ? c.metadata.projectId.trim() : '',
+          parentConversationId:
+            typeof c.parentConversationId === 'string'
+              ? c.parentConversationId.trim()
+              : typeof c?.metadata?.parentConversationId === 'string'
+              ? c.metadata.parentConversationId.trim()
+              : '',
+          rootConversationId:
+            typeof c.rootConversationId === 'string'
+              ? c.rootConversationId.trim()
+              : typeof c?.metadata?.rootConversationId === 'string'
+              ? c.metadata.rootConversationId.trim()
+              : '',
+        });
+      }
+    }
+  } catch {
+    // Ignore unreadable or malformed metadata cache
+  }
+
+  if (!lsAddr || !csrfToken) {
+    return { convMetaMap, lsApiConnected: false };
+  }
+
+  const endpoint = `http://${lsAddr}/product.v1.ConversationService/ListConversations`;
+  let pageToken = '';
+  let connected = false;
+
+  for (let page = 0; page < 10; page++) {
+    try {
+      const body = { pageSize: 100, includeArchived: true };
+      if (pageToken) body.pageToken = pageToken;
+
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrfToken,
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(2000),
+      });
+      if (!res.ok) break;
+      const json = await res.json();
+      connected = true;
+
+      const items = Array.isArray(json?.conversations) ? json.conversations : [];
+      for (const c of items) {
+        if (!c?.id) continue;
+        convMetaMap.set(c.id, {
+          title: typeof c?.annotations?.title === 'string' ? c.annotations.title.trim() : '',
+          summary: typeof c?.state?.summary === 'string' ? c.state.summary.trim() : '',
+          projectId: typeof c?.metadata?.projectId === 'string' ? c.metadata.projectId.trim() : '',
+          parentConversationId:
+            typeof c?.metadata?.parentConversationId === 'string' ? c.metadata.parentConversationId.trim() : '',
+          rootConversationId:
+            typeof c?.metadata?.rootConversationId === 'string' ? c.metadata.rootConversationId.trim() : '',
+        });
+      }
+
+      if (!json?.nextPageToken) break;
+      pageToken = json.nextPageToken;
+    } catch {
+      break;
+    }
+  }
+
+  return { convMetaMap, lsApiConnected: connected };
 }
 
 function getAppHtmlPath() {
@@ -71,6 +256,8 @@ function extractConversationTitle(rawContent) {
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, ' ')
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, ' ')
     .replace(/<[^>]+>/g, ' ')
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|file:\/\/\/)[^)]+\)/gi, '$1')
+    .replace(/^[#>*`\-\s]+/, '')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -81,7 +268,7 @@ function extractConversationTitle(rawContent) {
 // File-level parse cache keyed by file path -> { mtimeMs, size, parsed }
 const parseCache = new Map();
 
-async function parseTranscriptFile(filePath, convId) {
+async function parseTranscriptFile(filePath, convId, folderMatchers = []) {
   let stat;
   try {
     stat = await fs.promises.stat(filePath);
@@ -99,6 +286,7 @@ async function parseTranscriptFile(filePath, convId) {
   }
 
   let title = '';
+  let inferredProjectId = '';
   let firstAt = null;
   let lastAt = null;
   let totalIn = 0;
@@ -109,6 +297,11 @@ async function parseTranscriptFile(filePath, convId) {
   let totalToolCalls = 0;
   let activeDurationSec = 0;
   let prevStepMs = null;
+  let lastTurn = null;
+  let lastTurnMs = null;
+  let compactionCount = 0;
+  let lastCompactionAt = null;
+  let compactedPending = false;
 
   const taskRuns = [];
   let curRun = null;
@@ -157,6 +350,15 @@ async function parseTranscriptFile(filePath, convId) {
 
     for await (const line of rl) {
       if (!line || line[0] !== '{') continue;
+      if (!inferredProjectId && folderMatchers.length > 0) {
+        const normLine = line.replace(/\\\\/g, '/').replace(/\\/g, '/').toLowerCase();
+        for (const fm of folderMatchers) {
+          if (normLine.includes(fm.prefix)) {
+            inferredProjectId = fm.projectId;
+            break;
+          }
+        }
+      }
       let obj;
       try {
         obj = JSON.parse(line);
@@ -268,25 +470,57 @@ async function parseTranscriptFile(filePath, convId) {
         }
       }
 
-      const hasTokens =
-        typeof obj.input_tokens === 'number' ||
-        typeof obj.output_tokens === 'number' ||
-        typeof obj.cache_read_tokens === 'number';
-
-      if (!hasTokens) continue;
-
+      const isCheckpoint = obj.type === 'CHECKPOINT';
       const inTok = Math.max(0, Number(obj.input_tokens) || 0);
       const outTok = Math.max(0, Number(obj.output_tokens) || 0);
       const cacheTok = Math.max(0, Number(obj.cache_read_tokens) || 0);
-      if (inTok === 0 && outTok === 0 && cacheTok === 0) continue;
-
       const model =
         typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : 'unknown';
+
+      if (isCheckpoint) {
+        compactionCount += 1;
+        if (validDt) {
+          lastCompactionAt = validDt.toISOString();
+        }
+        if (lastTurnMs === null || dtMs === null || dtMs >= lastTurnMs) {
+          compactedPending = true;
+          lastTurn = {
+            total: outTok,
+            input: 0,
+            cache: 0,
+            output: outTok,
+            model,
+            at: validDt ? validDt.toISOString() : null,
+            isCompacted: true,
+          };
+          if (dtMs !== null) {
+            lastTurnMs = dtMs;
+          }
+        }
+      }
+
+      if (inTok === 0 && outTok === 0 && cacheTok === 0) continue;
 
       totalIn += inTok;
       totalOut += outTok;
       totalCache += cacheTok;
       totalTurns += 1;
+
+      if (!isCheckpoint && (lastTurnMs === null || dtMs === null || dtMs >= lastTurnMs)) {
+        compactedPending = false;
+        lastTurn = {
+          total: inTok + cacheTok + outTok,
+          input: inTok,
+          cache: cacheTok,
+          output: outTok,
+          model,
+          at: validDt ? validDt.toISOString() : null,
+          isCompacted: false,
+        };
+        if (dtMs !== null) {
+          lastTurnMs = dtMs;
+        }
+      }
 
       if (curRun) {
         curRun.turns += 1;
@@ -369,6 +603,7 @@ async function parseTranscriptFile(filePath, convId) {
   const parsed = {
     id: convId,
     title: convTitle,
+    inferredProjectId,
     firstAt,
     lastAt: lastAt || new Date(stat.mtimeMs).toISOString(),
     date: lastAt ? toLocalDateKey(new Date(lastAt)) : fallbackDate,
@@ -383,6 +618,11 @@ async function parseTranscriptFile(filePath, convId) {
     toolCalls: totalToolCalls,
     activeDurationSec: Math.round(activeDurationSec),
     longestTaskSec,
+    lastContextTokens: lastTurn ? lastTurn.total : 0,
+    lastTurn,
+    compacted: compactedPending,
+    compactionCount,
+    lastCompactionAt,
     taskRuns,
     dayBuckets,
     hourBuckets,
@@ -397,6 +637,11 @@ export async function collectUsageData() {
   const now = new Date();
   const todayKey = toLocalDateKey(now);
   const currentMonthKey = todayKey.slice(0, 7);
+
+  const [{ projectsMap, folderMatchers }, { convMetaMap, lsApiConnected }] = await Promise.all([
+    loadProjects(),
+    fetchConversationMetadata(),
+  ]);
 
   const dailyMap = {};
   const hourly = Array.from({ length: 24 }, (_, hour) => ({
@@ -446,7 +691,7 @@ export async function collectUsageData() {
       const results = await Promise.all(
         batch.map(async ({ convId, filePath }) => {
           seenFiles.add(filePath);
-          return parseTranscriptFile(filePath, convId);
+          return parseTranscriptFile(filePath, convId, folderMatchers);
         }),
       );
 
@@ -454,12 +699,42 @@ export async function collectUsageData() {
         if (!parsed) continue;
         readableTranscripts += 1;
 
+        const lsMeta = convMetaMap.get(parsed.id);
+        let projectId = lsMeta?.projectId || '';
+        if (!projectId || projectId === OUTSIDE_PROJECT_ID) {
+          const parentMeta =
+            (lsMeta?.parentConversationId && convMetaMap.get(lsMeta.parentConversationId)) ||
+            (lsMeta?.rootConversationId && convMetaMap.get(lsMeta.rootConversationId));
+          if (parentMeta?.projectId && parentMeta.projectId !== OUTSIDE_PROJECT_ID) {
+            projectId = parentMeta.projectId;
+          }
+        }
+        if (!projectId && parsed.inferredProjectId) {
+          projectId = parsed.inferredProjectId;
+        }
+        if (!projectId) {
+          projectId = OUTSIDE_PROJECT_ID;
+        }
+
+        const projectName =
+          projectId !== OUTSIDE_PROJECT_ID
+            ? projectsMap.get(projectId)?.name || projectId.slice(0, 8)
+            : null;
+
+        const resolvedTitle =
+          (lsMeta?.title && lsMeta.title.trim()) ||
+          (parsed.title && !parsed.title.startsWith('Session ') ? parsed.title : '') ||
+          extractConversationTitle(lsMeta?.summary || '') ||
+          parsed.title;
+
         if (parsed.turns > 0 || parsed.messages > 0) {
           totalActiveSec += parsed.activeDurationSec;
           totalToolCalls += parsed.toolCalls;
           conversations.push({
             id: parsed.id,
-            title: parsed.title,
+            title: resolvedTitle,
+            projectId,
+            projectName,
             date: parsed.date,
             activeDates: parsed.activeDates,
             firstAt: parsed.firstAt,
@@ -474,13 +749,23 @@ export async function collectUsageData() {
             toolCalls: parsed.toolCalls,
             activeDurationSec: parsed.activeDurationSec,
             longestTaskSec: parsed.longestTaskSec,
+            lastContextTokens: parsed.lastContextTokens,
+            lastTurn: parsed.lastTurn,
+            compacted: parsed.compacted,
+            compactionCount: parsed.compactionCount,
+            lastCompactionAt: parsed.lastCompactionAt,
           });
         }
 
         if (Array.isArray(parsed.taskRuns)) {
           for (const run of parsed.taskRuns) {
             if (run.durationSec > 0 || run.toolCalls > 0) {
-              allTaskRuns.push(run);
+              allTaskRuns.push({
+                ...run,
+                convTitle: resolvedTitle,
+                projectId,
+                projectName,
+              });
             }
           }
         }
@@ -601,6 +886,11 @@ export async function collectUsageData() {
     }
   }
 
+  const projectsList = Array.from(projectsMap.values()).map((p) => ({
+    id: p.id,
+    name: p.name,
+  }));
+
   return {
     generatedAt: now.toISOString(),
     todayKey,
@@ -614,6 +904,8 @@ export async function collectUsageData() {
       longestStreak,
       totalActiveSec: Math.round(totalActiveSec),
       totalToolCalls,
+      lsApiConnected,
+      projectsCount: projectsList.length,
     },
     quickSummary: {
       today: {
@@ -637,6 +929,7 @@ export async function collectUsageData() {
     },
     daily,
     hourly,
+    projects: projectsList,
     conversations: recentConversations,
     longestTasks,
   };
@@ -652,7 +945,7 @@ function formatCompact(n) {
 const server = new McpServer(
   {
     name: 'usage-monitor',
-    version: '1.2.0',
+    version: '1.3.0',
   },
   {
     capabilities: {
@@ -725,7 +1018,7 @@ server.registerTool(
     const t = data.quickSummary.today;
     const m = data.quickSummary.month;
     const summaryText = [
-      `Usage Monitor updated (${data.meta.readableTranscripts} local conversations scanned).`,
+      `Usage Monitor updated (${data.meta.readableTranscripts} local conversations scanned, ${data.meta.projectsCount} projects, metadata: ${data.meta.lsApiConnected ? 'live' : 'local'}).`,
       `Today (${data.todayKey}): ${formatCompact(t.total)} total tokens (${formatCompact(t.input)} input, ${formatCompact(t.output)} output, ${formatCompact(t.cache)} cached) across ${t.turns} turns.`,
       `This month (${data.currentMonthKey}): ${formatCompact(m.total)} total tokens across ${m.activeDays} active day(s). Current streak: ${data.meta.currentStreak} day(s).`,
     ].join('\n');

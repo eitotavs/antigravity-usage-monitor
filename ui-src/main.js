@@ -11,14 +11,17 @@ const state = {
   data: null,
   lang: detectLang(),
   langManual: false,
-  activeTab: 'overview', // overview | tasks
+  activeTab: 'overview', // overview | projects | tasks
   range: '30d', // today | 7d | 30d | month | 180d | all
   metric: 'total', // total | nocache | messages
   palette: 'green', // green | fire | blue | purple
   heatmapWeeks: 26, // 26 | 52
   chartMode: 'daily', // daily | monthly
+  projectSort: 'tokens', // tokens | recent | context
+  collapsedProjects: new Set(),
   showCost: true,
   selectedModel: null,
+  selectedProject: null,
   selectedDate: null,
   loading: true,
   refreshing: false,
@@ -27,6 +30,125 @@ const state = {
 
 const MODEL_COLORS = ['#3b82f6', '#10b981', '#a855f7', '#f59e0b', '#ec4899', '#06b6d4'];
 const PALETTES = ['green', 'fire', 'blue', 'purple'];
+const CONTEXT_WARN_TOKENS = 100_000;
+const CONTEXT_DANGER_TOKENS = 150_000;
+const CONTEXT_SCALE_MAX = 200_000;
+
+function getContextStatus(tokens, isCompacted = false) {
+  if (isCompacted) return 'compacted';
+  const n = Number(tokens) || 0;
+  if (n <= 0) return 'none';
+  if (n >= CONTEXT_DANGER_TOKENS) return 'danger';
+  if (n >= CONTEXT_WARN_TOKENS) return 'warn';
+  return 'ok';
+}
+
+function getContextStatusLabel(status, tr) {
+  if (status === 'compacted') return tr.ctxStatusCompacted;
+  if (status === 'danger') return tr.ctxStatusDanger;
+  if (status === 'warn') return tr.ctxStatusWarn;
+  if (status === 'ok') return tr.ctxStatusOk;
+  return '—';
+}
+
+function renderContextIcon(status) {
+  if (status === 'compacted') {
+    return `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+  }
+  if (status === 'danger') {
+    return `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
+  }
+  if (status === 'warn') {
+    return `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
+  }
+  return `<span class="ctx-dot ${status}" aria-hidden="true"></span>`;
+}
+
+function buildContextTooltipHtml(conv, tr) {
+  const ctxTok = Number(conv.lastContextTokens) || 0;
+  const status = getContextStatus(ctxTok, conv.compacted);
+  const compCount = Number(conv.compactionCount) || 0;
+  const lt = conv.lastTurn;
+  if (conv.compacted) {
+    return `
+      <div class="tooltip-title">${escapeHtml(tr.ctxLastTurnTitle)} · ${escapeHtml(getContextStatusLabel(status, tr))}</div>
+      ${ctxTok > 0 ? `<div><strong>~${formatFull(ctxTok)}</strong> ${tr.tokensUnit}</div>` : ''}
+      <div>${escapeHtml(tr.ctxCompactedHint)}</div>
+      ${compCount > 1 ? `<div style="opacity:0.8;margin-top:2px;">${escapeHtml(tr.ctxCompactedHistory(compCount))}</div>` : ''}
+    `;
+  }
+  if (!ctxTok || !lt) {
+    return `<div class="tooltip-title">${escapeHtml(tr.ctxLastTurnTitle)}</div><div>${escapeHtml(tr.ctxNoData)}</div>`;
+  }
+  return `
+    <div class="tooltip-title">${escapeHtml(tr.ctxLastTurnTitle)} · ${escapeHtml(getContextStatusLabel(status, tr))}</div>
+    <div><strong>${formatFull(ctxTok)}</strong> ${tr.tokensUnit}</div>
+    <div>${escapeHtml(tr.ctxBreakdown(formatCompact(lt.input), formatCompact(lt.cache), formatCompact(lt.output)))}</div>
+    ${compCount > 0 ? `<div style="color:var(--ctx-compacted-text);margin-top:2px;">${escapeHtml(tr.ctxCompactedHistory(compCount))}</div>` : ''}
+    <div style="opacity:0.75;margin-top:2px;">${escapeHtml(tr.ctxThresholdHint)}</div>
+  `;
+}
+
+function getConvProjectId(conv) {
+  return conv?.projectId || 'outside-of-project';
+}
+
+function getConvProjectName(conv, tr) {
+  if (conv?.projectName) return conv.projectName;
+  const pid = getConvProjectId(conv);
+  if (pid === 'outside-of-project') return tr.outsideProject;
+  return pid.slice(0, 8);
+}
+
+function renderFolderIcon() {
+  return `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`;
+}
+
+function renderConvRow(c, tr, { showProject = true } = {}) {
+  const tot = c.input + c.output + c.cache;
+  const noCache = c.input + c.output;
+  const durText = c.activeDurationSec > 0 ? ` · ${formatDuration(c.activeDurationSec)}` : '';
+  const ctxTok = Number(c.lastContextTokens) || 0;
+  const ctxStatus = getContextStatus(ctxTok, c.compacted);
+  const compCount = Number(c.compactionCount) || 0;
+  const rowAlertClass =
+    ctxStatus === 'danger' ? ' conv-danger' : ctxStatus === 'warn' ? ' conv-warn' : '';
+  const ctxBadgeHtml = c.compacted
+    ? `<span class="ctx-badge ctx-compacted" data-ctx-conv="${escapeHtml(c.id)}">${renderContextIcon('compacted')} ${escapeHtml(tr.ctxCompactedBadge)}${ctxTok > 0 ? ` · ~${formatCompact(ctxTok)}` : ''}</span>`
+    : ctxTok > 0
+      ? `<span class="ctx-badge ctx-${ctxStatus}" data-ctx-conv="${escapeHtml(c.id)}">${renderContextIcon(ctxStatus)} ${formatCompact(ctxTok)} ${tr.ctxShort}</span>`
+      : `<span class="ctx-badge ctx-none" data-ctx-conv="${escapeHtml(c.id)}">—</span>`;
+  const compactedSubTag =
+    !c.compacted && compCount > 0
+      ? `<span class="compacted-tag" title="${escapeHtml(tr.ctxCompactedHistory(compCount))}">↻ ${compCount}×</span>`
+      : '';
+
+  const pid = getConvProjectId(c);
+  const pName = getConvProjectName(c, tr);
+  const isOutside = pid === 'outside-of-project';
+  const isProjActive = state.selectedProject === pid;
+  const projectPillHtml = showProject
+    ? `<button type="button" class="project-pill${isOutside ? ' outside' : ''}${isProjActive ? ' active' : ''}" data-project-filter="${escapeHtml(pid)}" title="${escapeHtml(pName)}">${renderFolderIcon()}<span class="project-pill-label">${escapeHtml(pName)}</span></button>`
+    : '';
+
+  return `
+    <div class="conv-row${rowAlertClass}" title="${tr.inputLabel}: ${formatFull(c.input)} | ${tr.outputLabel}: ${formatFull(c.output)} | ${tr.cacheLabel}: ${formatFull(c.cache)}">
+      <div style="min-width:0;">
+        <div class="conv-title-row">
+          <div class="conv-title" title="${escapeHtml(c.title)}">${escapeHtml(c.title)}</div>
+          ${projectPillHtml}
+        </div>
+        <div class="conv-sub">${formatDateLocal(c.date)} · ${tr.turns(c.turns)} · ${c.messages} msgs${durText}${compactedSubTag}</div>
+      </div>
+      <span class="badge">${escapeHtml(formatModelName(c.model))}</span>
+      ${ctxBadgeHtml}
+      <div class="conv-tokens">
+        ${formatCompact(state.metric === 'nocache' ? noCache : tot)}
+        <div class="conv-tokens-sub">${state.metric === 'nocache' ? tr.noCacheUnit : tr.tokensUnit}</div>
+      </div>
+    </div>
+  `;
+}
 
 function t() {
   return TRANSLATIONS[state.lang] || TRANSLATIONS.en;
@@ -560,8 +682,16 @@ function render() {
     minute: '2-digit',
   });
 
-  // Active model filter banner
-  const filterBannerHtml = state.selectedModel
+  // Active model & project filter banners
+  const selectedProjectLabel = state.selectedProject
+    ? state.selectedProject === 'outside-of-project'
+      ? tr.outsideProject
+      : (data.projects || []).find((p) => p.id === state.selectedProject)?.name ||
+        data.conversations.find((c) => getConvProjectId(c) === state.selectedProject)?.projectName ||
+        state.selectedProject.slice(0, 8)
+    : '';
+
+  const modelFilterBannerHtml = state.selectedModel
     ? `
       <div class="filter-banner">
         <div>
@@ -572,6 +702,20 @@ function render() {
       </div>
     `
     : '';
+
+  const projectFilterBannerHtml = state.selectedProject
+    ? `
+      <div class="filter-banner">
+        <div>
+          <span>${tr.filterProjectPrefix}</span>
+          <strong>${escapeHtml(selectedProjectLabel)}</strong>
+        </div>
+        <button class="btn-link" id="clear-project-btn">${tr.clearFilter}</button>
+      </div>
+    `
+    : '';
+
+  const filterBannerHtml = modelFilterBannerHtml + projectFilterBannerHtml;
 
   const errorBannerHtml =
     state.error && state.data
@@ -637,11 +781,15 @@ function render() {
     .join('');
 
   // Filtered conversations
+  const convMap = new Map(data.conversations.map((c) => [c.id, c]));
   const filteredConvs = data.conversations
     .filter((c) => {
       if (state.selectedModel) {
         const used = Array.isArray(c.models) ? c.models.includes(state.selectedModel) : c.model === state.selectedModel;
         if (!used) return false;
+      }
+      if (state.selectedProject && getConvProjectId(c) !== state.selectedProject) {
+        return false;
       }
       if (state.selectedDate) {
         const dates = Array.isArray(c.activeDates) ? c.activeDates : [c.date];
@@ -651,29 +799,267 @@ function render() {
     })
     .slice(0, 14);
 
+  const latestContextConv =
+    data.conversations.find((c) => {
+      if (state.selectedModel) {
+        const used = Array.isArray(c.models) ? c.models.includes(state.selectedModel) : c.model === state.selectedModel;
+        if (!used) return false;
+      }
+      if (state.selectedProject && getConvProjectId(c) !== state.selectedProject) {
+        return false;
+      }
+      return c.compacted || (Number(c.lastContextTokens) || 0) > 0;
+    }) || null;
+
+  const latestCtxTok = Number(latestContextConv?.lastContextTokens) || 0;
+  const latestCtxStatus = getContextStatus(latestCtxTok, latestContextConv?.compacted);
+  const latestCtxPct = latestCtxTok > 0 ? Math.min(100, Math.max(3, Math.round((latestCtxTok / CONTEXT_SCALE_MAX) * 100))) : 0;
+  const contextCardClass =
+    latestCtxStatus === 'compacted'
+      ? ' ctx-card-compacted'
+      : latestCtxStatus === 'danger'
+        ? ' ctx-card-danger'
+        : latestCtxStatus === 'warn'
+          ? ' ctx-card-warn'
+          : '';
+  const contextValClass =
+    latestCtxStatus === 'compacted'
+      ? ' ctx-val-compacted'
+      : latestCtxStatus === 'danger'
+        ? ' ctx-val-danger'
+        : latestCtxStatus === 'warn'
+          ? ' ctx-val-warn'
+          : '';
+  const contextKpiValue = latestContextConv?.compacted
+    ? latestCtxTok > 0
+      ? `~${formatCompact(latestCtxTok)}`
+      : tr.ctxCompactedBadge
+    : latestCtxTok > 0
+      ? formatCompact(latestCtxTok)
+      : '—';
+
+  const contextCardHtml = `
+    <div class="card ctx-card${contextCardClass}" id="ctx-kpi-card" data-conv-id="${latestContextConv ? escapeHtml(latestContextConv.id) : ''}">
+      <div class="kpi-label">
+        <span>${tr.kpiContext}</span>
+        <span class="ctx-status-pill ${latestCtxStatus}">${renderContextIcon(latestCtxStatus)} ${escapeHtml(getContextStatusLabel(latestCtxStatus, tr))}</span>
+      </div>
+      <div class="kpi-value${contextValClass}">${contextKpiValue}</div>
+      <div class="ctx-meter-track" aria-hidden="true">
+        <div class="ctx-meter-fill ${latestCtxStatus}" style="width:${latestCtxPct}%"></div>
+        <div class="ctx-meter-tick" style="left:50%" title="100K"></div>
+        <div class="ctx-meter-tick" style="left:75%" title="150K"></div>
+      </div>
+      <div class="kpi-meta">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${latestContextConv ? escapeHtml(latestContextConv.title) : escapeHtml(tr.ctxNoData)}</span>
+      </div>
+    </div>
+  `;
+
   const convsHtml =
     filteredConvs.length === 0
       ? `<div class="empty-state" style="padding:18px 0;">${tr.noConvs}</div>`
-      : filteredConvs
-          .map((c) => {
-            const tot = c.input + c.output + c.cache;
-            const noCache = c.input + c.output;
-            const durText = c.activeDurationSec > 0 ? ` · ${formatDuration(c.activeDurationSec)}` : '';
+      : filteredConvs.map((c) => renderConvRow(c, tr, { showProject: true })).join('');
+
+  // Projects tab calculations (filtered by active range & optional model)
+  const projectGroupMap = new Map();
+  for (const c of data.conversations) {
+    if (state.selectedModel) {
+      const used = Array.isArray(c.models) ? c.models.includes(state.selectedModel) : c.model === state.selectedModel;
+      if (!used) continue;
+    }
+    if (state.selectedProject && getConvProjectId(c) !== state.selectedProject) {
+      continue;
+    }
+    if (c.date < bounds.startKey || c.date > bounds.endKey) continue;
+
+    const pid = getConvProjectId(c);
+    const pName = getConvProjectName(c, tr);
+    let grp = projectGroupMap.get(pid);
+    if (!grp) {
+      grp = {
+        id: pid,
+        name: pName,
+        isOutside: pid === 'outside-of-project',
+        input: 0,
+        output: 0,
+        cache: 0,
+        turns: 0,
+        messages: 0,
+        activeDurationSec: 0,
+        estCost: 0,
+        maxContextTokens: 0,
+        warnSessions: 0,
+        dangerSessions: 0,
+        lastAt: c.lastAt || '',
+        sessions: [],
+      };
+      projectGroupMap.set(pid, grp);
+    }
+
+    grp.input += c.input || 0;
+    grp.output += c.output || 0;
+    grp.cache += c.cache || 0;
+    grp.turns += c.turns || 0;
+    grp.messages += c.messages || 0;
+    grp.activeDurationSec += c.activeDurationSec || 0;
+    grp.estCost += estimateModelCost(c.model, c.input, c.output, c.cache).cost;
+    const ctxTok = Number(c.lastContextTokens) || 0;
+    if (ctxTok > grp.maxContextTokens) grp.maxContextTokens = ctxTok;
+    const ctxSt = getContextStatus(ctxTok, c.compacted);
+    if (ctxSt === 'danger') grp.dangerSessions += 1;
+    else if (ctxSt === 'warn') grp.warnSessions += 1;
+    if ((c.lastAt || '') > grp.lastAt) grp.lastAt = c.lastAt || '';
+    grp.sessions.push(c);
+  }
+
+  const projectGroups = Array.from(projectGroupMap.values());
+  const projectMetricTotal =
+    projectGroups.reduce((acc, g) => acc + getMetricValue(g), 0) || 1;
+
+  projectGroups.sort((a, b) => {
+    if (state.projectSort === 'recent') {
+      return (b.lastAt || '').localeCompare(a.lastAt || '');
+    }
+    if (state.projectSort === 'context') {
+      return b.maxContextTokens - a.maxContextTokens || getMetricValue(b) - getMetricValue(a);
+    }
+    return getMetricValue(b) - getMetricValue(a);
+  });
+
+  for (const g of projectGroups) {
+    g.sessions.sort((a, b) => {
+      if (state.projectSort === 'context') {
+        return (Number(b.lastContextTokens) || 0) - (Number(a.lastContextTokens) || 0);
+      }
+      return (b.lastAt || '').localeCompare(a.lastAt || '');
+    });
+  }
+
+  const namedProjectGroups = projectGroups.filter((g) => !g.isOutside);
+  const topProjectGroup =
+    projectGroups
+      .slice()
+      .sort((a, b) => getMetricValue(b) - getMetricValue(a))[0] || null;
+  const totalProjectSessions = projectGroups.reduce((acc, g) => acc + g.sessions.length, 0);
+  const totalDangerSessions = projectGroups.reduce((acc, g) => acc + g.dangerSessions, 0);
+  const totalWarnSessions = projectGroups.reduce((acc, g) => acc + g.warnSessions, 0);
+
+  const projectsTabChip =
+    projectGroups.length > 0 ? `<span class="tab-chip">${namedProjectGroups.length || projectGroups.length}</span>` : '';
+
+  const projectCardsHtml =
+    projectGroups.length === 0
+      ? `<section class="card"><div class="empty-state" style="padding:20px 0;">${tr.noProjectsInPeriod}</div></section>`
+      : projectGroups
+          .map((g) => {
+            const val = getMetricValue(g);
+            const pct = Math.max(1, Math.round((val / projectMetricTotal) * 100));
+            const maxCtxStatus = getContextStatus(g.maxContextTokens);
+            const isCollapsed = state.collapsedProjects.has(g.id);
+            const durText = g.activeDurationSec > 0 ? ` · ${formatDuration(g.activeDurationSec)}` : '';
+            const costText = state.showCost ? ` · ${formatUsd(g.estCost)}` : '';
+            const maxCtxBadge =
+              g.maxContextTokens > 0
+                ? `<span class="ctx-status-pill ${maxCtxStatus}">${renderContextIcon(maxCtxStatus)} ${tr.maxContextLabel} ${formatCompact(g.maxContextTokens)}</span>`
+                : '';
+            const sessionsHtml = g.sessions
+              .map((s) => renderConvRow(s, tr, { showProject: false }))
+              .join('');
+
             return `
-              <div class="conv-row" title="${tr.inputLabel}: ${formatFull(c.input)} | ${tr.outputLabel}: ${formatFull(c.output)} | ${tr.cacheLabel}: ${formatFull(c.cache)}">
-                <div style="min-width:0;">
-                  <div class="conv-title">${escapeHtml(c.title)}</div>
-                  <div class="conv-sub">${formatDateLocal(c.date)} · ${tr.turns(c.turns)} · ${c.messages} msgs${durText}</div>
+              <section class="card project-card${isCollapsed ? ' collapsed' : ''}">
+                <button type="button" class="project-card-header" data-project-toggle="${escapeHtml(g.id)}" aria-expanded="${!isCollapsed}">
+                  <div class="project-head-left">
+                    <div class="project-name-row">
+                      <svg class="project-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="6 9 12 15 18 9"/>
+                      </svg>
+                      ${renderFolderIcon()}
+                      <span class="project-name${g.isOutside ? ' outside' : ''}">${escapeHtml(g.name)}</span>
+                      ${maxCtxBadge}
+                    </div>
+                    <div class="project-meta">
+                      <span>${tr.sessionsUnit(g.sessions.length)} · ${tr.turns(g.turns)}${durText}</span>
+                      <span>· ${tr.projectShare(pct)}${costText}</span>
+                    </div>
+                  </div>
+                  <div class="project-head-right">
+                    <div class="project-tokens-val">${formatCompact(val)}</div>
+                    <div class="project-tokens-sub">
+                      <span class="dot dot-in"></span>${formatCompact(g.input)}
+                      · <span class="dot dot-out"></span>${formatCompact(g.output)}
+                      ${state.metric !== 'nocache' ? `· <span class="dot dot-cache"></span>${formatCompact(g.cache)}` : ''}
+                    </div>
+                  </div>
+                </button>
+                <div class="project-share-track" aria-hidden="true">
+                  <div class="project-share-fill" style="width:${pct}%"></div>
                 </div>
-                <span class="badge">${escapeHtml(formatModelName(c.model))}</span>
-                <div class="conv-tokens">
-                  ${formatCompact(state.metric === 'nocache' ? noCache : tot)}
-                  <div class="conv-tokens-sub">${state.metric === 'nocache' ? tr.noCacheUnit : tr.tokensUnit}</div>
+                <div class="project-sessions">
+                  <div class="conv-list">${sessionsHtml}</div>
                 </div>
-              </div>
+              </section>
             `;
           })
           .join('');
+
+  const projectAlertSummary = [];
+  if (totalDangerSessions > 0) projectAlertSummary.push(`${totalDangerSessions} ≥150K`);
+  if (totalWarnSessions > 0) projectAlertSummary.push(`${totalWarnSessions} ≥100K`);
+
+  const projectsTabHtml = `
+    <section class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">
+          <span>${tr.projectsActiveKpi}</span>
+          <span>${tr.rangeLabels[state.range]}</span>
+        </div>
+        <div class="kpi-value">${namedProjectGroups.length}</div>
+        <div class="kpi-meta">
+          <span>${tr.sessionsUnit(totalProjectSessions)}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">
+          <span>${tr.topProjectKpi}</span>
+          <span>${tr.rangeLabels[state.range]}</span>
+        </div>
+        <div class="kpi-value">${topProjectGroup ? formatCompact(getMetricValue(topProjectGroup)) : '0'}</div>
+        <div class="kpi-meta">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${topProjectGroup ? escapeHtml(topProjectGroup.name) : '—'}</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="kpi-label">
+          <span>${tr.projectSessionsKpi}</span>
+          <span>${tr.rangeLabels[state.range]}</span>
+        </div>
+        <div class="kpi-value">${totalProjectSessions}</div>
+        <div class="kpi-meta">
+          <span>${projectAlertSummary.length > 0 ? projectAlertSummary.join(' · ') : escapeHtml(tr.ctxStatusOk)}</span>
+        </div>
+      </div>
+    </section>
+
+    <div class="projects-toolbar">
+      <div class="section-hint ctx-legend-hint">
+        <span>${escapeHtml(tr.ctxLastTurnTitle)}:</span>
+        <span><span class="ctx-dot ok"></span>&lt;100K</span>
+        <span><span class="ctx-dot warn"></span>&ge;100K</span>
+        <span><span class="ctx-dot danger"></span>&ge;150K</span>
+      </div>
+      <div class="segmented" role="group" aria-label="Sort projects">
+        <button data-project-sort="tokens" class="${state.projectSort === 'tokens' ? 'active' : ''}">${tr.sortByTokens}</button>
+        <button data-project-sort="recent" class="${state.projectSort === 'recent' ? 'active' : ''}">${tr.sortByRecent}</button>
+        <button data-project-sort="context" class="${state.projectSort === 'context' ? 'active' : ''}">${tr.sortByContext}</button>
+      </div>
+    </div>
+
+    ${projectCardsHtml}
+  `;
 
   // Tasks & Records tab calculations (filtered by active range & optional model)
   const filteredTasks = (data.longestTasks || []).filter((r) => {
@@ -974,6 +1360,10 @@ function render() {
         <button class="view-tab ${state.activeTab === 'overview' ? 'active' : ''}" data-tab="overview" role="tab" aria-selected="${state.activeTab === 'overview'}">
           ${tr.tabOverview}
         </button>
+        <button class="view-tab ${state.activeTab === 'projects' ? 'active' : ''}" data-tab="projects" role="tab" aria-selected="${state.activeTab === 'projects'}">
+          ${tr.tabProjects}
+          ${projectsTabChip}
+        </button>
         <button class="view-tab ${state.activeTab === 'tasks' ? 'active' : ''}" data-tab="tasks" role="tab" aria-selected="${state.activeTab === 'tasks'}">
           ${tr.tabTasks}
           ${topTaskTabChip}
@@ -984,7 +1374,9 @@ function render() {
       ${errorBannerHtml}
 
       ${
-        state.activeTab === 'tasks'
+        state.activeTab === 'projects'
+          ? projectsTabHtml
+          : state.activeTab === 'tasks'
           ? tasksTabHtml
           : `
       <section class="kpi-grid">
@@ -1000,6 +1392,8 @@ function render() {
             <span><span class="dot dot-cache"></span>${formatCompact(todayRec.cache)}</span>
           </div>
         </div>
+
+        ${contextCardHtml}
 
         <div class="card">
           <div class="kpi-label">
@@ -1104,9 +1498,17 @@ function render() {
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="recent-convs-card">
         <div class="section-header">
-          <h2 class="section-title">${state.selectedDate ? tr.convsOnDay(formatDateLocal(state.selectedDate)) : tr.recentConvsTitle}</h2>
+          <div>
+            <h2 class="section-title">${state.selectedDate ? tr.convsOnDay(formatDateLocal(state.selectedDate)) : tr.recentConvsTitle}</h2>
+            <div class="section-hint ctx-legend-hint">
+              <span>${escapeHtml(tr.ctxLastTurnTitle)}:</span>
+              <span><span class="ctx-dot ok"></span>&lt;100K</span>
+              <span><span class="ctx-dot warn"></span>&ge;100K</span>
+              <span><span class="ctx-dot danger"></span>&ge;150K</span>
+            </div>
+          </div>
           <span class="section-hint">${tr.shownCount(filteredConvs.length)}</span>
         </div>
         <div class="conv-list">${convsHtml}</div>
@@ -1174,6 +1576,39 @@ function render() {
   document.getElementById('clear-model-btn')?.addEventListener('click', () => {
     state.selectedModel = null;
     render();
+  });
+
+  document.getElementById('clear-project-btn')?.addEventListener('click', () => {
+    state.selectedProject = null;
+    render();
+  });
+
+  root.querySelectorAll('[data-project-filter]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const pid = btn.getAttribute('data-project-filter');
+      state.selectedProject = state.selectedProject === pid ? null : pid;
+      render();
+    });
+  });
+
+  root.querySelectorAll('[data-project-sort]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.projectSort = btn.getAttribute('data-project-sort');
+      render();
+    });
+  });
+
+  root.querySelectorAll('[data-project-toggle]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const pid = btn.getAttribute('data-project-toggle');
+      if (state.collapsedProjects.has(pid)) {
+        state.collapsedProjects.delete(pid);
+      } else {
+        state.collapsedProjects.add(pid);
+      }
+      render();
+    });
   });
 
   document.getElementById('dismiss-error-btn')?.addEventListener('click', () => {
@@ -1272,10 +1707,38 @@ function render() {
       col.addEventListener('mouseleave', hideTooltip);
     });
   }
+
+  // Context KPI card & per-chat context pill interactions
+  const ctxKpiCard = document.getElementById('ctx-kpi-card');
+  if (ctxKpiCard) {
+    const convId = ctxKpiCard.getAttribute('data-conv-id');
+    const conv = convId ? convMap.get(convId) : null;
+    if (conv) {
+      ctxKpiCard.addEventListener('mouseenter', (ev) => {
+        showTooltip(ev, buildContextTooltipHtml(conv, tr));
+      });
+      ctxKpiCard.addEventListener('mousemove', moveTooltip);
+      ctxKpiCard.addEventListener('mouseleave', hideTooltip);
+    }
+    ctxKpiCard.addEventListener('click', () => {
+      document.getElementById('recent-convs-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  }
+
+  root.querySelectorAll('.ctx-badge[data-ctx-conv]').forEach((badge) => {
+    const convId = badge.getAttribute('data-ctx-conv');
+    const conv = convId ? convMap.get(convId) : null;
+    if (!conv) return;
+    badge.addEventListener('mouseenter', (ev) => {
+      showTooltip(ev, buildContextTooltipHtml(conv, tr));
+    });
+    badge.addEventListener('mousemove', moveTooltip);
+    badge.addEventListener('mouseleave', hideTooltip);
+  });
 }
 
 // MCP App connection
-const app = new App({ name: 'Usage Monitor', version: '1.2.0' }, {});
+const app = new App({ name: 'Usage Monitor', version: '1.3.0' }, {});
 let appConnected = false;
 let lastRefreshAt = 0;
 

@@ -17,10 +17,38 @@ function toIsoDaysAgo(daysAgo, hour = 14, minute = 15, second = 0) {
   return d.toISOString();
 }
 
-// Create synthetic fixture brain directory to verify parsing, streaks, corrupted lines, and multi-day sessions
+// Create synthetic fixture brain and projects directories
 const tmpBrain = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-monitor-test-'));
+const tmpProjects = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-monitor-proj-'));
+const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-monitor-data-'));
 
 try {
+  fs.writeFileSync(
+    path.join(tmpProjects, 'proj-demo.json'),
+    JSON.stringify({
+      id: 'proj-demo',
+      name: 'Demo Project',
+      projectResources: {
+        resources: [{ folderUri: 'file:///C:/Projects/Demo%20App' }],
+      },
+    }),
+    'utf8',
+  );
+
+  fs.writeFileSync(
+    path.join(tmpData, 'conversations-meta.json'),
+    JSON.stringify({
+      conversations: [
+        {
+          id: 'conv-beta',
+          title: 'MCP Apps Sidebar Title',
+          projectId: 'proj-demo',
+        },
+      ],
+    }),
+    'utf8',
+  );
+
   // 1. Healthy multi-day conversation with two models + corrupted trailing line
   const c1Logs = path.join(tmpBrain, 'conv-alpha', '.system_generated', 'logs');
   fs.mkdirSync(c1Logs, { recursive: true });
@@ -29,7 +57,7 @@ try {
       type: 'USER_INPUT',
       source: 'USER_EXPLICIT',
       created_at: toIsoDaysAgo(2, 10),
-      content: '<USER_REQUEST>\nBuild a dashboard\n</USER_REQUEST><ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>',
+      content: '<USER_REQUEST>\nBuild a dashboard in C:\\Projects\\Demo App\\src\n</USER_REQUEST><ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>',
     }),
     JSON.stringify({
       type: 'PLANNER_RESPONSE',
@@ -83,7 +111,79 @@ try {
   ];
   fs.writeFileSync(path.join(c2Logs, 'transcript_full.jsonl'), c2Lines.join('\n'), 'utf8');
 
-  // 3. Empty dir and empty file (must be ignored safely)
+  // 3. Conversation right after /compact CHECKPOINT (pending next turn)
+  const cCompactLogs = path.join(tmpBrain, 'conv-compact', '.system_generated', 'logs');
+  fs.mkdirSync(cCompactLogs, { recursive: true });
+  fs.writeFileSync(
+    path.join(cCompactLogs, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: toIsoDaysAgo(1, 11, 0, 0),
+        content: 'Long debugging thread',
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        created_at: toIsoDaysAgo(1, 11, 1, 0),
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 3000,
+        cache_read_tokens: 180000,
+        output_tokens: 900,
+      }),
+      JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: toIsoDaysAgo(1, 11, 2, 0),
+        content: '/compact',
+      }),
+      JSON.stringify({
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        created_at: toIsoDaysAgo(1, 11, 2, 0),
+        input_tokens: 2500,
+        cache_read_tokens: 185000,
+        output_tokens: 3200,
+      }),
+    ].join('\n'),
+    'utf8',
+  );
+
+  // 4. Conversation that continued after /compact CHECKPOINT
+  const cResumedLogs = path.join(tmpBrain, 'conv-resumed', '.system_generated', 'logs');
+  fs.mkdirSync(cResumedLogs, { recursive: true });
+  fs.writeFileSync(
+    path.join(cResumedLogs, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        type: 'USER_INPUT',
+        source: 'USER_EXPLICIT',
+        created_at: toIsoDaysAgo(2, 12, 0, 0),
+        content: 'Resumed after compact',
+      }),
+      JSON.stringify({
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        created_at: toIsoDaysAgo(2, 12, 1, 0),
+        input_tokens: 2000,
+        cache_read_tokens: 160000,
+        output_tokens: 3500,
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        source: 'MODEL',
+        created_at: toIsoDaysAgo(2, 12, 2, 0),
+        model: 'gemini-4-hydrogen-high',
+        input_tokens: 22000,
+        cache_read_tokens: 2000,
+        output_tokens: 1000,
+      }),
+    ].join('\n'),
+    'utf8',
+  );
+
+  // 5. Empty dir and empty file (must be ignored safely)
   const c3Logs = path.join(tmpBrain, 'conv-empty', '.system_generated', 'logs');
   fs.mkdirSync(c3Logs, { recursive: true });
   fs.writeFileSync(path.join(c3Logs, 'transcript.jsonl'), '', 'utf8');
@@ -94,6 +194,8 @@ try {
     env: {
       ...process.env,
       ANTIGRAVITY_BRAIN_DIR: tmpBrain,
+      ANTIGRAVITY_PROJECTS_DIR: tmpProjects,
+      USAGE_MONITOR_DATA_DIR: tmpData,
       USAGE_MONITOR_APP_HTML: path.join(pluginDist, 'ui', 'app.html'),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -175,7 +277,7 @@ try {
     assert.ok(!callRes.result?.isError, 'open_usage_monitor returned isError');
     const sc = callRes.result?.structuredContent;
     assert.ok(sc, 'Missing structuredContent');
-    assert.equal(sc.meta.readableTranscripts, 2, 'Should read 2 non-empty transcripts');
+    assert.equal(sc.meta.readableTranscripts, 4, 'Should read 4 non-empty transcripts');
     assert.equal(sc.meta.currentStreak, 3, 'Should detect 3-day consecutive streak');
     assert.equal(sc.meta.longestStreak, 3, 'Longest streak should be 3');
     assert.equal(sc.quickSummary.today.input, 500);
@@ -185,12 +287,40 @@ try {
 
     const alphaConv = sc.conversations.find((c) => c.id === 'conv-alpha');
     assert.ok(alphaConv, 'conv-alpha missing');
-    assert.equal(alphaConv.title, 'Build a dashboard', 'Should strip tags cleanly from title');
+    assert.equal(
+      alphaConv.title,
+      'Build a dashboard in C:\\Projects\\Demo App\\src',
+      'Should strip tags cleanly from title',
+    );
+    assert.equal(alphaConv.projectId, 'proj-demo', 'Should infer projectId from folder path');
+    assert.equal(alphaConv.projectName, 'Demo Project', 'Should resolve projectName from projects dir');
     assert.equal(alphaConv.activeDates.length, 2, 'Multi-day session should record 2 activeDates');
     assert.equal(alphaConv.models.length, 2, 'Should record both models used in conv-alpha');
     assert.equal(alphaConv.toolCalls, 3, 'Should count 3 tool calls across conv-alpha');
     assert.equal(alphaConv.activeDurationSec, 510, 'Should sum 210s + 300s active work ignoring overnight gap');
     assert.equal(alphaConv.longestTaskSec, 300, 'Longest single run in conv-alpha should be 300s');
+    assert.equal(alphaConv.lastContextTokens, 6600, 'Last-turn context should reflect final turn (2000+4000+600)');
+    assert.equal(alphaConv.lastTurn?.model, 'claude-3-7-sonnet', 'Last turn model should match final turn');
+
+    const betaConv = sc.conversations.find((c) => c.id === 'conv-beta');
+    assert.ok(betaConv, 'conv-beta missing');
+    assert.equal(betaConv.lastContextTokens, 2100, 'conv-beta lastContextTokens should be 2100');
+    assert.equal(betaConv.title, 'MCP Apps Sidebar Title', 'Metadata cache should override prompt title');
+    assert.equal(betaConv.projectId, 'proj-demo', 'Metadata cache should assign projectId');
+    assert.equal(betaConv.projectName, 'Demo Project', 'Should resolve projectName from metadata projectId');
+    assert.equal(sc.projects?.length, 1, 'Should expose loaded projects list');
+
+    const compactConv = sc.conversations.find((c) => c.id === 'conv-compact');
+    assert.ok(compactConv, 'conv-compact missing');
+    assert.equal(compactConv.compacted, true, 'conv-compact should be marked compacted right after CHECKPOINT');
+    assert.equal(compactConv.compactionCount, 1, 'conv-compact should record 1 compaction');
+    assert.equal(compactConv.lastContextTokens, 3200, 'compacted conv should use summary output tokens instead of 190K pre-compaction spike');
+
+    const resumedConv = sc.conversations.find((c) => c.id === 'conv-resumed');
+    assert.ok(resumedConv, 'conv-resumed missing');
+    assert.equal(resumedConv.compacted, false, 'conv-resumed should clear pending compacted flag after next turn');
+    assert.equal(resumedConv.compactionCount, 1, 'conv-resumed should preserve compactionCount');
+    assert.equal(resumedConv.lastContextTokens, 25000, 'conv-resumed should reflect post-compaction turn tokens');
 
     assert.ok(Array.isArray(sc.longestTasks) && sc.longestTasks.length >= 2, 'longestTasks should be populated');
     assert.equal(sc.longestTasks[0].durationSec, 300, 'Top longest task should be 300s');
@@ -204,7 +334,7 @@ try {
       arguments: { forceRescan: true },
     });
     assert.ok(!refreshRes.result?.isError, 'refresh_usage_data returned isError');
-    assert.equal(refreshRes.result?.structuredContent?.meta?.readableTranscripts, 2);
+    assert.equal(refreshRes.result?.structuredContent?.meta?.readableTranscripts, 4);
 
     assert.equal(stderr.trim(), '', `Unexpected server stderr: ${stderr}`);
     console.log('ALL MCP APP TESTS PASSED (initialize, tools, resources, CSP check, fixtures, streaks, refresh)');
@@ -213,4 +343,6 @@ try {
   }
 } finally {
   fs.rmSync(tmpBrain, { recursive: true, force: true });
+  fs.rmSync(tmpProjects, { recursive: true, force: true });
+  fs.rmSync(tmpData, { recursive: true, force: true });
 }
